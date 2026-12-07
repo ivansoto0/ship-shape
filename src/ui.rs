@@ -38,6 +38,8 @@ const EXIT_WATCHDOG: Duration = Duration::from_secs(15);
 /// path of the flow frees the next check.
 struct ActiveCheck;
 
+type UpdateGuard = Box<dyn Fn() -> bool + Send>;
+
 impl ActiveCheck {
 	fn acquire() -> Option<Self> {
 		UPDATE_CHECK_ACTIVE.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| Self)
@@ -151,7 +153,33 @@ pub fn run_update_check_with_exit_handler(
 	trigger: CheckTrigger,
 	on_exit: impl FnOnce() + Send + 'static,
 ) {
-	let on_exit: Box<dyn FnOnce() + Send> = Box::new(on_exit);
+	start_check(config, parent, channel, trigger, Box::new(|| true), Box::new(on_exit));
+}
+
+/// Like [`run_update_check`], with a guard evaluated on the UI thread before showing results or
+/// starting installation. Return false when the parent closes or the app becomes busy.
+pub fn run_update_check_while(
+	config: Arc<UpdaterConfig>,
+	parent: &dyn WxWidget,
+	channel: UpdateChannel,
+	trigger: CheckTrigger,
+	can_update: impl Fn() -> bool + Send + 'static,
+) {
+	let app_window = ParentWindow::new(parent);
+	start_check(config, parent, channel, trigger, Box::new(can_update), Box::new(move || close_app(app_window)));
+}
+
+fn start_check(
+	config: Arc<UpdaterConfig>,
+	parent: &dyn WxWidget,
+	channel: UpdateChannel,
+	trigger: CheckTrigger,
+	can_update: UpdateGuard,
+	on_exit: Box<dyn FnOnce() + Send>,
+) {
+	if !can_update() {
+		return;
+	}
 	let Some(check) = ActiveCheck::acquire() else {
 		tracing::info!(?trigger, "update check skipped, since another is still running");
 		return;
@@ -167,13 +195,20 @@ pub fn run_update_check_with_exit_handler(
 			Ok(UpdateCheckOutcome::UpToDate(version)) => tracing::info!(%version, "up to date"),
 			Err(e) => tracing::warn!(error = %e, "update check failed"),
 		}
-		wx_utils::post_to_ui(move || match outcome {
-			Ok(UpdateCheckOutcome::UpdateAvailable(result)) => offer_update(config, check, parent, result, on_exit),
-			Ok(UpdateCheckOutcome::UpToDate(version)) if trigger == CheckTrigger::Manual => {
-				show_up_to_date(parent, &version);
+		wx_utils::post_to_ui(move || {
+			if !can_update() {
+				return;
 			}
-			Err(e) if trigger == CheckTrigger::Manual => show_error(parent, &e),
-			Ok(UpdateCheckOutcome::UpToDate(_)) | Err(_) => {}
+			match outcome {
+				Ok(UpdateCheckOutcome::UpdateAvailable(result)) => {
+					offer_update(config, check, parent, result, on_exit, can_update);
+				}
+				Ok(UpdateCheckOutcome::UpToDate(version)) if trigger == CheckTrigger::Manual => {
+					show_up_to_date(parent, &version);
+				}
+				Err(e) if trigger == CheckTrigger::Manual => show_error(parent, &e),
+				Ok(UpdateCheckOutcome::UpToDate(_)) | Err(_) => {}
+			}
 		});
 	});
 }
@@ -202,13 +237,14 @@ fn offer_update(
 	parent: ParentWindow,
 	result: UpdateAvailableResult,
 	on_exit: Box<dyn FnOnce() + Send>,
+	can_update: UpdateGuard,
 ) {
 	let plain_notes = markdown_to_text(&result.release_notes);
 	let release_notes = if plain_notes.is_empty() { t("No release notes provided.") } else { plain_notes };
 	let accepted = show_update_dialog(&parent, &result.latest_version, &release_notes, &config.app_display_name);
 	tracing::info!(accepted, "update offered");
-	if accepted {
-		start_download(config, check, parent, result, on_exit);
+	if accepted && can_update() {
+		start_download(config, check, parent, result, on_exit, can_update);
 	}
 }
 
@@ -218,6 +254,7 @@ fn start_download(
 	parent: ParentWindow,
 	result: UpdateAvailableResult,
 	on_exit: Box<dyn FnOnce() + Send>,
+	can_update: UpdateGuard,
 ) {
 	let title = t("%s Update").replace("%s", &config.app_display_name);
 	#[cfg(not(target_os = "macos"))]
@@ -229,6 +266,17 @@ fn start_download(
 	run_without_estimate(&parent, &title, &t("Downloading update..."), work, move |download, ended| {
 		tracing::info!(?ended, ok = download.is_ok(), "update download window closed");
 		if ended == Ended::Completed {
+			if !can_update() {
+				#[cfg(not(target_os = "macos"))]
+				if let Ok(path) = download {
+					let _ = std::fs::remove_file(path);
+				}
+				#[cfg(target_os = "macos")]
+				if let Ok(Ok(InstallOutcome::OpenAndQuit { image, .. })) = download {
+					platform::remove_private_download(&image);
+				}
+				return;
+			}
 			#[cfg(not(target_os = "macos"))]
 			let download = download.map(|path| platform::install(&install_config, &path));
 			match download {
