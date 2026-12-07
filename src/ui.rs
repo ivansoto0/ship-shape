@@ -169,6 +169,19 @@ pub fn run_update_check_while(
 	start_check(config, parent, channel, trigger, Box::new(can_update), Box::new(move || close_app(app_window)));
 }
 
+/// Like [`run_update_check_while`], with a custom exit handler to announce the restart
+/// or perform other shutdown work. See [`run_update_check_with_exit_handler`].
+pub fn run_update_check_while_with_exit_handler(
+	config: Arc<UpdaterConfig>,
+	parent: &dyn WxWidget,
+	channel: UpdateChannel,
+	trigger: CheckTrigger,
+	can_update: impl Fn() -> bool + Send + 'static,
+	on_exit: impl FnOnce() + Send + 'static,
+) {
+	start_check(config, parent, channel, trigger, Box::new(can_update), Box::new(on_exit));
+}
+
 fn start_check(
 	config: Arc<UpdaterConfig>,
 	parent: &dyn WxWidget,
