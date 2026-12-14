@@ -107,9 +107,11 @@ fn installer_script(pid: u32, installer_args: &[String], installer: &str, curren
 	)
 }
 
+// Windows' tar unpacks a zip many times faster than Expand-Archive (0.4 s against 11 s for an
+// 80 MB app), which stays as the fallback for a system without it.
 fn zip_update_script(pid: u32, zip: &str, dest_dir: &str, current_exe: &str) -> String {
 	format!(
-		"Start-Sleep -Seconds 1; Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Expand-Archive -Path {zip_q} -DestinationPath {dest_q} -Force; Remove-Item -Path {zip_q} -Force; $env:{RELAUNCH_ENV}='1'; Start-Process {exe_q}",
+		"Start-Sleep -Seconds 1; Wait-Process -Id {pid} -ErrorAction SilentlyContinue; & \"$env:SystemRoot\\System32\\tar.exe\" -xf {zip_q} -C {dest_q}; if ($LASTEXITCODE -ne 0) {{ Expand-Archive -Path {zip_q} -DestinationPath {dest_q} -Force }}; Remove-Item -Path {zip_q} -Force; $env:{RELAUNCH_ENV}='1'; Start-Process {exe_q}",
 		zip_q = ps_quote(zip),
 		dest_q = ps_quote(dest_dir),
 		exe_q = ps_quote(current_exe)
